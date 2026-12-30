@@ -1,152 +1,85 @@
 # OpenCodeCore
 
-An unofficial, standalone Swift 6 client for the OpenCode V2 server on iOS 26+.
-The client and its offline tests are extracted from the upstream
-[`anomalyco/opencode-mobile`](https://github.com/anomalyco/opencode-mobile)
-repository, preserving the upstream MIT `LICENSE` in the generated package.
-Repository owner: `tmyrden` (`https://github.com/tmyrden/OpenCodeCore.git`).
+OpenCodeCore is an unofficial Swift client for OpenCode V2 servers. Use it
+to build an iOS interface for browsing sessions, sending prompts, streaming
+events, and answering permission requests.
 
-Core owns the existing client, public models, authentication, transport,
-retries, wire decoding and extractor. The package is a regular Swift package
-whose product and module are both `OpenCodeCore`.
+Extracted from [`anomalyco/opencode-mobile`](https://github.com/anomalyco/opencode-mobile)
+and distributed under the [MIT license](LICENSE).
 
-## Use in an iOS project
+## Requirements
 
-In Xcode add the package directory as a local package and link `OpenCodeCore`.
-With SwiftPM use:
+- Swift 6.2 or later and an iOS 26 or newer SDK
+- An app targeting iOS 26 or later
+- An OpenCode V2 server
+
+## Installation
+
+Add the remote package at the desired release tag:
 
 ```swift
-.package(path: "../OpenCodeCore")
+.package(url: "https://github.com/tmyrden/OpenCodeCore.git", exact: "0.587.1")
 ```
 
-and the target dependency:
+Link the product in your target:
 
 ```swift
 .product(name: "OpenCodeCore", package: "OpenCodeCore")
 ```
 
-For URL-based SwiftPM consumption use
-`https://github.com/tmyrden/OpenCodeCore.git` at a published version tag. See
-`Tools/sync/consumer/` for a standalone consumer that keeps its own package
-independent of the extractor.
+## Read a session transcript
+
+Pass the server’s base URL without `/api`. This example checks the connection
+and counts the items returned for the first top-level session.
 
 ```swift
 import Foundation
 import OpenCodeCore
 
-func start(url: URL, password: String, directory: String) async throws {
+func inspectServer(url: URL, password: String) async throws {
     let client = Client(url: url, password: password)
     try await client.health()
-    let agents = try await client.agents(directory: directory)
-    let session = try await client.createSession(directory: directory)
-    _ = try await client.sendPrompt(sessionID: session.id, text: "Describe this project",
-                                    agent: agents.first?.id)
-    // Admission isn't completion; refresh again as events arrive.
-    _ = try await client.transcript(sessionID: session.id)
+
+    let sessions = try await client.sessions()
+    guard let session = sessions.first else { return }
+    let transcript = try await client.transcript(sessionID: session.id)
+
+    print("Session:", session.id, "items:", transcript.count)
 }
 ```
 
-Use a trusted HTTPS origin. Basic auth defaults to user `opencode`; an empty
-password omits Basic auth. `headers:` accepts custom `Client.Header` values.
-`sessions()` lists roots; `session(id:)` reads one session. `switchAgent` is a
-separate operation: `sendPrompt(agent:)` awaits it and won't post after refusal.
-Serialize switches and sends per session. Client-generated IDs survive transport
-retries. For manual retries reuse the same `id:` or `messageID:`; reconcile
-`ClientError.unconfirmedPromptID` before resending.
+## Authentication
 
-Iterate `for try await event in client.events()` in a cancellable task.
-Events are bounded hints and live projections. Reconnect after disconnect and
-refresh from REST; don't append deltas twice or discard provisional rows just
-because they're outside the fetched window. Keep the last pending snapshot on
-read failure. Use `pendingRequests(sessionID:directory:)` only for active
-locations: each directory can start services and MCP processes. Answer with
-`replyPermission`, `replyForm` or `cancelForm`; pass `locationDirectory` for
-global forms.
+Basic authentication defaults to user `opencode`. An empty password disables
+Basic authentication. Pass custom `Client.Header` values through `headers:`.
+Use HTTPS to protect credentials in transit. The app manages credential storage.
 
-No UI, Markdown rendering (text stays raw), image cache, durable outbox,
-queued agent scheduling, app diagnostics journal, browser, push, voice service,
-device MCP, automatic reconnect or credential persistence.
+## Sending prompts and retrying writes
 
-## Extractor tools
+`sendPrompt` returns a message ID, not the completed response. The client
+reuses IDs across transport retries. For manual retries, reuse the original
+`id:` for `createSession` or `messageID:` for `sendPrompt`. If the error
+includes `ClientError.unconfirmedPromptID`, check the transcript for that ID
+before resending.
 
-`Tools/sync/` contains the generator, installer, verifier and disposable Git
-fixture checks. They are not package dependencies. Requirements on macOS are
-Xcode 27 with an iOS simulator runtime, Python 3.10+, Git and `xcodebuildmcp`
-(tested with 2.7). SwiftPM needs access to GitHub or cached dependencies. The
-tests use scripted HTTP responses, not an OpenCode server, account, signing team
-or live agent. Generation and installation are plain Python and work without
-macOS; only verification needs macOS.
+`sendPrompt(agent:)` first awaits `switchAgent(sessionID:agent:)`. A refused or
+failed switch throws and never posts the prompt. Serialize switches and sends
+per session.
 
-### Generate a candidate
+## Events and pending requests
 
-Require an explicit upstream mobile checkout path outside this repository, and
-only committed inputs are read:
+`events()` is a best-effort `AsyncThrowingStream` of bounded live notifications,
+not durable state. Iterate it in a cancellable task. Reconnect after the stream
+ends and reconcile through REST; do not apply deltas twice or discard
+provisional rows solely because they fall outside the fetched transcript
+window. Keep the last pending snapshot when a refresh fails.
 
-```sh
-Tools/sync/sync --source /path/to/opencode-mobile --ref ios/v0.587.1 \
-  --output /path/to/OpenCodeCore-candidate --generate-only
-```
+`pendingRequests(...)` is location-scoped and may start services and MCP
+processes on the server, so pass only active directories. Answer requests with
+`replyPermission`, `replyForm`, or `cancelForm`; for global forms pass
+`directory:` to scope the reply.
 
-`--generate-only` creates a new output directory only (it refuses an existing
-path), does not run a verifier and never reports a verified release. It works
-on Linux with Python 3.12. Relative `--source` and `--output` paths resolve
-against the caller's working directory.
+## Maintainer documentation
 
-`Tools/sync/manifest.json` adds support files to the recursive
-`ios/OpenCode/Server/**/*.swift` mirror; `Tools/sync/adapt.py` extracts pure
-declarations and removes app presentation hooks. Fix drift there or in
-`Tools/sync/template/`, never in the generated tree. The generated
-`.shadow-client.json` records top-level `tag`, peeled `commit`, upstream
-`repository` (`https://github.com/anomalyco/opencode-mobile.git`), generator
-input digests and output SHA-256 digests without private checkout paths.
-
-The extractor directory is relocatable: copy it and run its `sync` with explicit
-paths from any working directory, including paths containing spaces.
-
-### Install into the repository
-
-```sh
-Tools/sync/install /path/to/OpenCodeCore-candidate /path/to/OpenCodeCore
-```
-
-Arguments are the generated candidate directory and a clean existing Git
-repository root. Installation materializes only `Package.swift`,
-`Sources/OpenCodeCore/`, `Tests/OpenCodeCoreTests/`, `LICENSE` and
-`.shadow-client.json`, preserving `.git`, `Tools/`, docs and all other
-human-owned files. It tracks the previous generated inventory from the
-provenance file, removes obsolete owned files and prunes their empty
-directories, and rejects collisions, path escapes, symlinks and modified
-managed files. A failed check leaves the repository unchanged.
-
-### Verify a disposable package on macOS
-
-For the default team lease runner (`~/bin/mac-sim-lease --`):
-
-```sh
-Tools/sync/sync --source /path/to/opencode-mobile --ref ios/v0.587.1 \
-  --output "$PWD/OpenCodeCore-package"
-```
-
-On a personal Mac without the lease service, select an **idle, shut-down**
-simulator from `xcodebuildmcp simulator list` and pass
-`--local-simulator "$SIM_UDID"`; or pass `--runner 'my-lease --'` for a custom
-lease command prefix that exports `SIM_UDID` and owns cleanup. This mode uses
-the existing owned-directory swap for disposable output trees only and never
-swaps the repository root. After a successful sync it runs the package tests
-and links a Release dynamic library in an isolated standalone consumer with
-fresh DerivedData.
-
-### Fixture checks
-
-```sh
-Tools/sync/check-fixtures --source /path/to/opencode-mobile --ref ios/v0.587.1
-```
-
-Fixture checks build disposable Git repositories from the supplied source path
-and tag, then cover nested add/rename/delete, dirty input isolation,
-deterministic reruns, stale adapters, symlink inputs, collisions, ownership and
-install safety. Add `--local-simulator "$SIM_UDID"` (or
-`--verified <verified-package>`) to compile an intentionally broken revision
-and confirm that the previous package survives.
-
-Keep Xcode workspace files, DerivedData and build products out of commits.
+Generator, installation, verification, and fixture instructions live in
+[`Tools/sync/README.md`](Tools/sync/README.md).
