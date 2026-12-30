@@ -1,0 +1,338 @@
+#!/usr/bin/env python3
+"""Materialize a generated OpenCodeCore candidate into a clean repository root."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+MARK = ".shadow-client.json"
+GENERATOR = "opencode-core/1"
+REPOSITORY = "https://github.com/anomalyco/opencode-mobile.git"
+MODULE = "OpenCodeCore"
+TESTS = "OpenCodeCoreTests"
+ROOT_FILES = ("Package.swift", "LICENSE")
+SOURCE_ROOT = f"Sources/{MODULE}/"
+TEST_ROOT = f"Tests/{TESTS}/"
+DIRECTORIES = ("Sources", f"Sources/{MODULE}", "Tests", f"Tests/{TESTS}")
+HEX64 = re.compile(r"[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe(rel):
+    path = Path(rel)
+    if not rel or path.is_absolute() or ".." in path.parts or str(path) != rel or "\\" in rel:
+        raise ValueError(f"unsafe path: {rel!r}")
+    return rel
+
+
+def overlaps(left, right):
+    return left == right or left in right.parents or right in left.parents
+
+
+def managed_output(rel):
+    safe(rel)
+    if rel == MARK:
+        raise ValueError(f"provenance must not be listed in outputs: {rel}")
+    return rel in ROOT_FILES or rel.startswith(SOURCE_ROOT) or rel.startswith(TEST_ROOT)
+
+
+def validate_entry(rel, is_dir):
+    safe(rel)
+    if is_dir:
+        if rel in DIRECTORIES or rel.startswith(SOURCE_ROOT) or rel.startswith(TEST_ROOT):
+            return
+        raise ValueError(f"unexpected candidate directory: {rel}")
+    if rel in (*ROOT_FILES, MARK) or rel.startswith(SOURCE_ROOT) or rel.startswith(TEST_ROOT):
+        return
+    raise ValueError(f"unexpected candidate file: {rel}")
+
+
+def validate_marker(data):
+    try:
+        record = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"invalid provenance JSON: {error}") from error
+    if not isinstance(record, dict):
+        raise ValueError("provenance must be a JSON object")
+    if record.get("generator") != GENERATOR:
+        raise ValueError("unexpected provenance generator")
+    if record.get("repository") != REPOSITORY:
+        raise ValueError(f"unexpected provenance repository: {record.get('repository')!r}")
+    tag = record.get("tag")
+    if not isinstance(tag, str) or not tag:
+        raise ValueError("missing provenance tag")
+    commit = record.get("commit")
+    if not isinstance(commit, str) or not COMMIT.fullmatch(commit):
+        raise ValueError(f"invalid provenance commit: {commit!r}")
+    inputs = record.get("inputs")
+    outputs = record.get("outputs")
+    if not isinstance(inputs, dict) or not isinstance(outputs, dict):
+        raise ValueError("provenance inputs and outputs must be objects")
+    for name, value in inputs.items():
+        safe(name)
+        if not isinstance(value, str) or not HEX64.fullmatch(value):
+            raise ValueError(f"invalid provenance input digest: {name}")
+    for name, value in outputs.items():
+        if not managed_output(name):
+            raise ValueError(f"unmanaged provenance output: {name}")
+        if not isinstance(value, str) or not HEX64.fullmatch(value):
+            raise ValueError(f"invalid provenance output digest: {name}")
+    return record
+
+
+def scan_candidate(root, marker_data_holder):
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"expected regular candidate directory: {root}")
+    entries = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise ValueError(f"symlink in candidate: {path}")
+        rel = path.relative_to(root).as_posix()
+        if path.is_dir():
+            validate_entry(rel, True)
+        elif path.is_file():
+            validate_entry(rel, False)
+            data = path.read_bytes()
+            if rel == MARK:
+                marker_data_holder.append(data)
+            else:
+                entries[rel] = data
+        else:
+            raise ValueError(f"not a regular file or directory: {path}")
+    if len(marker_data_holder) != 1:
+        raise ValueError(f"missing provenance file: {root / MARK}")
+    return entries, marker_data_holder[0]
+
+
+def load_candidate(candidate_arg):
+    if candidate_arg.is_symlink():
+        raise ValueError(f"symlink candidate: {candidate_arg}")
+    if not candidate_arg.exists() or not candidate_arg.is_dir():
+        raise ValueError(f"candidate not found: {candidate_arg}")
+    candidate = candidate_arg.resolve()
+    holder = []
+    entries, marker_data = scan_candidate(candidate, holder)
+    record = validate_marker(marker_data)
+    outputs = record["outputs"]
+    current = {rel: digest(data) for rel, data in entries.items()}
+    if current != outputs:
+        raise ValueError("candidate files do not match provenance outputs")
+    for required in ROOT_FILES:
+        if required not in outputs:
+            raise ValueError(f"candidate missing managed file: {required}")
+    if not any(rel.startswith(SOURCE_ROOT) for rel in outputs):
+        raise ValueError(f"candidate missing files under {SOURCE_ROOT}")
+    if not any(rel.startswith(TEST_ROOT) for rel in outputs):
+        raise ValueError(f"candidate missing files under {TEST_ROOT}")
+    return candidate, marker_data, record, entries
+
+
+def git_output(cwd, *args):
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(cwd), *args],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    if result.returncode:
+        detail = result.stderr.strip()
+        raise ValueError(f"git {' '.join(args)} failed: {detail}")
+    return result.stdout
+
+
+def validate_root(root_arg):
+    if root_arg.is_symlink():
+        raise ValueError(f"symlink repository root: {root_arg}")
+    if not root_arg.exists() or not root_arg.is_dir():
+        raise ValueError(f"repository root not found: {root_arg}")
+    root = root_arg.resolve()
+    if not (root / ".git").exists():
+        raise ValueError(f"expected existing Git repository root: {root}")
+    if Path(git_output(root, "rev-parse", "--show-toplevel").strip()).resolve() != root:
+        raise ValueError(f"expected repository root: {root}")
+    if git_output(root, "rev-parse", "--is-inside-work-tree").strip() != "true":
+        raise ValueError(f"expected working tree: {root}")
+    if git_output(root, "status", "--porcelain=v1", "--untracked-files=all").strip():
+        raise ValueError(f"repository root is not clean: {root}")
+    return root
+
+
+def root_path(root, rel):
+    safe(rel)
+    current = root
+    for part in Path(rel).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError(f"symlink in managed path: {rel}")
+    return root / rel
+
+
+def scan_existing(root):
+    files = {}
+    for rel in ROOT_FILES:
+        path = root_path(root, rel)
+        if path.exists():
+            if not path.is_file():
+                raise ValueError(f"collision at managed file: {rel}")
+            files[rel] = digest(path.read_bytes())
+    for top, target in (("Sources", MODULE), ("Tests", TESTS)):
+        top_path = root_path(root, top)
+        if top_path.exists():
+            if not top_path.is_dir():
+                raise ValueError(f"collision: {top} is not a directory")
+            target_rel = f"{top}/{target}"
+            target_path = root_path(root, target_rel)
+            if target_path.exists():
+                if target_path.is_symlink() or not target_path.is_dir():
+                    raise ValueError(f"collision at managed directory: {target_rel}")
+                for entry in sorted(target_path.rglob("*")):
+                    rel = entry.relative_to(root).as_posix()
+                    if entry.is_symlink():
+                        raise ValueError(f"symlink in managed path: {rel}")
+                    if entry.is_file():
+                        safe(rel)
+                        files[rel] = digest(entry.read_bytes())
+                    elif not entry.is_dir():
+                        raise ValueError(f"not a regular file or directory: {rel}")
+    marker = root / MARK
+    if marker.exists() and (marker.is_symlink() or not marker.is_file()):
+        raise ValueError(f"invalid provenance path: {marker}")
+    return files
+
+
+def inspect_previous(root):
+    marker_path = root_path(root, MARK)
+    previous_bytes = None
+    previous_outputs = {}
+    if marker_path.exists():
+        if not marker_path.is_file():
+            raise ValueError(f"invalid provenance path: {MARK}")
+        previous_bytes = marker_path.read_bytes()
+        record = validate_marker(previous_bytes)
+        previous_outputs = record["outputs"]
+        for rel, expected in previous_outputs.items():
+            path = root_path(root, rel)
+            if not path.exists() or not path.is_file():
+                raise ValueError(f"modified managed file: {rel}")
+            if digest(path.read_bytes()) != expected:
+                raise ValueError(f"modified managed file: {rel}")
+    actual = scan_existing(root)
+    if previous_bytes is None:
+        if actual:
+            rel = sorted(actual)[0]
+            raise ValueError(f"collision with existing managed file: {rel}")
+    else:
+        for rel in actual:
+            if rel not in previous_outputs:
+                raise ValueError(f"collision with unowned file: {rel}")
+        if set(actual) != set(previous_outputs):
+            missing = sorted(set(previous_outputs) - set(actual))
+            if missing:
+                raise ValueError(f"modified managed file: {missing[0]}")
+            extra = sorted(set(actual) - set(previous_outputs))
+            raise ValueError(f"collision with unowned file: {extra[0]}")
+    return previous_bytes, previous_outputs
+
+
+def check_write_paths(root, new_outputs, obsolete):
+    for rel in new_outputs:
+        path = root_path(root, rel)
+        if path.exists() and not path.is_file():
+            raise ValueError(f"collision at managed path: {rel}")
+        parent = Path(rel).parent
+        while parent != Path("."):
+            parent_rel = parent.as_posix()
+            parent_path = root_path(root, parent_rel)
+            if parent_path.exists() and not parent_path.is_dir():
+                if parent_rel in obsolete:
+                    break
+                raise ValueError(f"collision: {parent_rel} is not a directory")
+            parent = parent.parent
+
+
+def prune_empty_parents(root, rel):
+    parent = Path(rel).parent
+    while parent != Path("."):
+        rel_text = parent.as_posix()
+        managed = rel_text in (f"Sources/{MODULE}", f"Tests/{TESTS}") or \
+            rel_text.startswith(SOURCE_ROOT) or rel_text.startswith(TEST_ROOT)
+        if not managed:
+            break
+        path = root_path(root, rel_text)
+        if not path.is_dir() or any(path.iterdir()):
+            break
+        path.rmdir()
+        parent = parent.parent
+
+
+def atomic_write(path, data):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".install-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+        os.chmod(name, 0o644)
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise ValueError("usage: install CANDIDATE_DIR REPOSITORY_ROOT")
+    candidate, marker_data, record, entries = load_candidate(Path(sys.argv[1]))
+    root = validate_root(Path(sys.argv[2]))
+    if overlaps(candidate, root):
+        raise ValueError("candidate and repository root overlap")
+    previous_bytes, previous_outputs = inspect_previous(root)
+    new_outputs = record["outputs"]
+    new_hashes = {rel: digest(data) for rel, data in entries.items()}
+    obsolete = sorted(set(previous_outputs) - set(new_outputs))
+    check_write_paths(root, new_outputs, obsolete)
+    if git_output(root, "status", "--porcelain=v1", "--untracked-files=all").strip():
+        raise ValueError(f"repository root changed during planning: {root}")
+
+    for rel in obsolete:
+        path = root_path(root, rel)
+        if digest(path.read_bytes()) != previous_outputs[rel]:
+            raise ValueError(f"modified managed file: {rel}")
+        path.unlink()
+        prune_empty_parents(root, rel)
+
+    for rel in sorted(new_outputs):
+        if rel in previous_outputs and previous_outputs[rel] == new_hashes[rel]:
+            continue
+        path = root_path(root, rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, entries[rel])
+
+    marker_path = root_path(root, MARK)
+    if previous_bytes != marker_data:
+        atomic_write(marker_path, marker_data)
+
+    current = scan_existing(root)
+    if current != new_outputs:
+        raise ValueError("installed managed inventory verification failed")
+    if marker_path.read_bytes() != marker_data:
+        raise ValueError("installed provenance verification failed")
+    print(f"Installed {len(new_outputs)} managed files into {root}")
+    print(f"Tag {record['tag']} commit {record['commit']}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"install: {error}")

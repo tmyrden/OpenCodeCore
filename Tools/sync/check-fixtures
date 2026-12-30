@@ -1,0 +1,556 @@
+#!/usr/bin/env python3
+"""Disposable local Git fixture checks for OpenCodeCore Tools/sync."""
+
+import argparse
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+
+HERE = Path(__file__).resolve().parent
+SYNC = HERE / "sync"
+INSTALL = HERE / "install"
+ARCHIVE_PATHS = ("LICENSE", "ios/OpenCode", "ios/OpenCodeTests")
+MISSING_SYMBOL = "ShadowFixtureMissingSymbol"
+REPOSITORY = "https://github.com/anomalyco/opencode-mobile.git"
+GIT_ENV = {
+    **os.environ,
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_AUTHOR_NAME": "Shadow Fixture",
+    "GIT_AUTHOR_EMAIL": "shadow-fixture@example.invalid",
+    "GIT_COMMITTER_NAME": "Shadow Fixture",
+    "GIT_COMMITTER_EMAIL": "shadow-fixture@example.invalid",
+}
+
+
+def git(cwd, *args, input_data=None):
+    result = subprocess.run(
+        ["git", "--no-replace-objects", "-C", str(cwd), *args],
+        input=input_data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=GIT_ENV,
+    )
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
+    return result
+
+
+def commit(fixture, message, stage_all=True):
+    if stage_all:
+        git(fixture, "add", "-A")
+    git(fixture, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null",
+        "commit", "-q", "--no-verify", "-m", message)
+    return git(fixture, "rev-parse", "HEAD").stdout.decode().strip()
+
+
+def clone(root, base, name):
+    dest = root / name
+    result = subprocess.run(
+        ["git", "clone", "-q", "--no-hardlinks", str(base), str(dest)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=GIT_ENV,
+    )
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"git clone fixture failed: {detail}")
+    git(dest, "config", "core.autocrlf", "false")
+    return dest
+
+
+def init_repo(path):
+    path.mkdir()
+    git(path, "init", "-q")
+    git(path, "config", "core.autocrlf", "false")
+    return path
+
+
+def build_base(root, source, ref):
+    base = root / "base"
+    init_repo(base)
+    archive = git(source, "archive", ref, "--", *ARCHIVE_PATHS).stdout
+    result = subprocess.run(
+        ["tar", "-x", "-C", str(base)], input=archive,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if result.returncode:
+        detail = result.stderr.decode(errors="replace").strip()
+        raise RuntimeError(f"could not extract input archive: {detail}")
+    commit(base, "fixture baseline")
+    tag = ref[len("refs/tags/"):] if ref.startswith("refs/tags/") else ref
+    if tag != "HEAD":
+        git(base, "tag", tag)
+    return base, tag
+
+
+def load_sync():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    return runpy.run_path(str(SYNC))
+
+
+def generate_stage(generate, source, ref, stage):
+    with contextlib.redirect_stdout(io.StringIO()):
+        generate(source.resolve(), ref, stage)
+    return stage
+
+
+def snapshot(root):
+    result = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise AssertionError(f"unexpected symlink in package: {path}")
+        if path.is_file():
+            result[path.relative_to(root).as_posix()] = path.read_bytes()
+    return result
+
+
+def worktree_snapshot(root):
+    result = {}
+    for path in sorted(root.rglob("*")):
+        if ".git" in path.relative_to(root).parts:
+            continue
+        if path.is_symlink():
+            result[path.relative_to(root).as_posix()] = ("symlink", os.readlink(path))
+        elif path.is_file():
+            result[path.relative_to(root).as_posix()] = path.read_bytes()
+    return result
+
+
+def managed_files(root):
+    result = {}
+    for rel in ("Package.swift", "LICENSE"):
+        path = root / rel
+        if path.is_file():
+            result[rel] = path.read_bytes()
+    for folder in ("Sources/OpenCodeCore", "Tests/OpenCodeCoreTests"):
+        base = root / folder
+        if base.exists():
+            for path in sorted(base.rglob("*")):
+                if path.is_symlink():
+                    raise AssertionError(f"unexpected symlink in managed tree: {path}")
+                if path.is_file():
+                    result[path.relative_to(root).as_posix()] = path.read_bytes()
+    return result
+
+
+def expect_value_error(label, action, *needles):
+    try:
+        action()
+    except ValueError as error:
+        message = str(error)
+        missing = [needle for needle in needles if needle not in message]
+        if missing:
+            raise AssertionError(f"{label}: missing {missing} in error: {message}") from error
+        return
+    raise AssertionError(f"{label}: expected ValueError")
+
+
+def run_install(candidate, root):
+    result = subprocess.run(
+        [str(INSTALL), str(candidate), str(root)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if result.returncode:
+        raise AssertionError(f"install failed: {result.stdout[-4000:]}")
+    return result
+
+
+def expect_install_error(label, candidate, root, *needles):
+    before = worktree_snapshot(root)
+    result = subprocess.run(
+        [str(INSTALL), str(candidate), str(root)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if result.returncode == 0:
+        raise AssertionError(f"{label}: install unexpectedly succeeded")
+    output = result.stdout or ""
+    missing = [needle for needle in needles if needle not in output]
+    if missing:
+        raise AssertionError(f"{label}: missing {missing} in output: {output[-4000:]}")
+    if worktree_snapshot(root) != before:
+        raise AssertionError(f"{label}: failed install changed repository")
+
+
+def install_checks(root, core, baseline, mutated, marker_name):
+    candidate_outputs = {name: data for name, data in snapshot(baseline).items() if name != marker_name}
+    human = {
+        "README.md": b"# Fixture Core\n",
+        "Tools/keep.txt": b"human-owned tool\n",
+        "docs/notes.md": b"human-owned docs\n",
+        "Sources/Other/Human.swift": b"nonisolated enum Human {}\n",
+        ".gitignore": b".build/\n",
+    }
+    for rel, data in human.items():
+        path = core / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    commit(core, "fixture core human files")
+
+    run_install(baseline, core)
+    if managed_files(core) != candidate_outputs:
+        raise AssertionError("install: managed files do not match candidate")
+    if (core / marker_name).read_bytes() != (baseline / marker_name).read_bytes():
+        raise AssertionError("install: provenance does not match candidate")
+    for rel, data in human.items():
+        if (core / rel).read_bytes() != data:
+            raise AssertionError(f"install: human file changed: {rel}")
+    commit(core, "install baseline candidate")
+    print("ok install materializes managed files and preserves human files", flush=True)
+
+    run_install(mutated, core)
+    if managed_files(core) != {name: data for name, data in snapshot(mutated).items() if name != marker_name}:
+        raise AssertionError("install: updated managed files do not match candidate")
+    if (core / "Sources/OpenCodeCore/Server/ServerPath.swift").exists():
+        raise AssertionError("install: obsolete owned file was not removed")
+    if (core / "Sources/OpenCodeCore/Server/MachinePath.swift").exists():
+        raise AssertionError("install: renamed owned file was not removed")
+    if not (core / "Sources/OpenCodeCore/Server/Deep/RenamedMachinePath.swift").is_file():
+        raise AssertionError("install: renamed owned file was not materialized")
+    for rel, data in human.items():
+        if (core / rel).read_bytes() != data:
+            raise AssertionError(f"install: human file changed after update: {rel}")
+    commit(core, "install mutated candidate")
+    print("ok install removes obsolete owned files and preserves human files", flush=True)
+
+    run_install(baseline, core)
+    if managed_files(core) != candidate_outputs:
+        raise AssertionError("install: restored managed files do not match baseline candidate")
+    if (core / "Sources/OpenCodeCore/Server/Deep").exists():
+        raise AssertionError("install: empty obsolete directory was not pruned")
+    for rel, data in human.items():
+        if (core / rel).read_bytes() != data:
+            raise AssertionError(f"install: human file changed after restore: {rel}")
+    commit(core, "restore baseline candidate")
+    print("ok install prunes empty obsolete directories", flush=True)
+
+    modified = clone(root, core, "core-modified")
+    package = modified / "Package.swift"
+    package.write_bytes(package.read_bytes() + b"\n// modified\n")
+    commit(modified, "modify managed file")
+    expect_install_error("modified managed file", baseline, modified, "modified managed file")
+    print("ok install rejects modified managed files", flush=True)
+
+    collision = clone(root, core, "core-collision")
+    unowned = collision / "Sources/OpenCodeCore/Unowned.swift"
+    unowned.write_text("nonisolated enum Unowned {}\n")
+    commit(collision, "add unowned managed path file")
+    expect_install_error("unowned managed collision", baseline, collision, "collision with unowned file")
+    print("ok install rejects unowned managed-path files", flush=True)
+
+    dirty = clone(root, core, "core-dirty")
+    (dirty / "README.md").write_bytes(b"dirty\n")
+    expect_install_error("dirty repository root", baseline, dirty, "not clean")
+    print("ok install requires a clean repository root", flush=True)
+
+    bare = root / "core-unowned-root"
+    init_repo(bare)
+    (bare / "Package.swift").write_text("// human package\n")
+    commit(bare, "human root package")
+    expect_install_error("unowned root file collision", baseline, bare, "collision with existing managed file")
+    print("ok install rejects unowned root managed files", flush=True)
+
+    bad = root / "bad-candidate"
+    shutil.copytree(baseline, bad)
+    (bad / "extra.txt").write_text("extra\n")
+    expect_install_error("unexpected candidate file", bad, core, "unexpected candidate file")
+    bad_link = root / "bad-candidate-link"
+    shutil.copytree(baseline, bad_link)
+    (bad_link / "Sources/OpenCodeCore/Link.swift").symlink_to("Client.swift")
+    expect_install_error("candidate symlink", bad_link, core, "symlink in candidate")
+    bad_escape = root / "bad-candidate-escape"
+    shutil.copytree(baseline, bad_escape)
+    marker = json.loads((bad_escape / marker_name).read_text())
+    marker["outputs"]["../escape"] = "0" * 64
+    (bad_escape / marker_name).write_text(json.dumps(marker))
+    expect_install_error("provenance path escape", bad_escape, core, "unsafe path")
+    print("ok install enforces strict candidate managed paths", flush=True)
+
+
+def fast_checks(root, base, sync, tag):
+    generate = sync["generate"]
+    owned = sync["owned"]
+    marker_name = sync["MARK"]
+
+    baseline = generate_stage(generate, base, tag, root / "stage-base")
+    marker = json.loads((baseline / marker_name).read_text())
+    expected_sha = git(base, "rev-parse", "HEAD").stdout.decode().strip()
+    if marker.get("repository") != REPOSITORY:
+        raise AssertionError("provenance repository mismatch")
+    if marker.get("tag") != tag:
+        raise AssertionError(f"provenance tag mismatch: {marker.get('tag')!r} != {tag!r}")
+    if marker.get("commit") != expected_sha:
+        raise AssertionError("provenance commit mismatch")
+    for name in marker.get("inputs", {}):
+        if Path(name).is_absolute() or ".." in Path(name).parts or "\\" in name:
+            raise AssertionError(f"provenance input is not a clean relative path: {name}")
+    if '.library(name: "OpenCodeCore", targets: ["OpenCodeCore"])' not in (baseline / "Package.swift").read_text():
+        raise AssertionError("missing standalone OpenCodeCore library")
+    if "@testable import OpenCodeCore" not in (baseline / "Tests/OpenCodeCoreTests/WireFixture.swift").read_text():
+        raise AssertionError("fixture test import was not rewritten to OpenCodeCore")
+    print("ok provenance and renamed standalone package", flush=True)
+
+    cli_out = root / "cli-generated"
+    cli = subprocess.run(
+        [sys.executable, str(SYNC), "--source", str(base.resolve()), "--ref", tag,
+         "--output", str(cli_out), "--generate-only"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if cli.returncode:
+        raise AssertionError(f"sync --generate-only failed: {cli.stdout[-4000:]}")
+    if snapshot(cli_out) != snapshot(baseline):
+        raise AssertionError("sync --generate-only output differs from generated baseline")
+    if (root / "verified").exists() or list(root.glob(".shadow-*")):
+        raise AssertionError("sync --generate-only left verification or staging artifacts")
+    cli_before = snapshot(cli_out)
+    repeat = subprocess.run(
+        [sys.executable, str(SYNC), "--source", str(base.resolve()), "--ref", tag,
+         "--output", str(cli_out), "--generate-only"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if repeat.returncode == 0:
+        raise AssertionError("sync --generate-only overwrote an existing output")
+    if snapshot(cli_out) != cli_before:
+        raise AssertionError("sync --generate-only changed an existing output")
+    print("ok generate-only creates a new unverified directory", flush=True)
+
+    fixture = clone(root, base, "mutations")
+    extension_rel = Path("ios/OpenCode/Server/Deep/Nested/ShadowFixtureExtension.swift")
+    extension = (
+        b'nonisolated enum ShadowFixtureExtension {\n'
+        b'  static let marker = "nested-extension"\n'
+        b'}\n'
+    )
+    extension_path = fixture / extension_rel
+    extension_path.parent.mkdir(parents=True)
+    extension_path.write_bytes(extension)
+    commit(fixture, "add nested server extension")
+    stage_added = generate_stage(generate, fixture, "HEAD", root / "stage-added")
+    added_out = Path("Sources/OpenCodeCore/Server/Deep/Nested/ShadowFixtureExtension.swift")
+    if not (stage_added / added_out).is_file() or (stage_added / added_out).read_bytes() != extension:
+        raise AssertionError("added nested extension was not mirrored")
+    print("ok added nested extension", flush=True)
+
+    old_machine = Path("ios/OpenCode/Server/MachinePath.swift")
+    new_machine = Path("ios/OpenCode/Server/Deep/RenamedMachinePath.swift")
+    old_bytes = (fixture / old_machine).read_bytes()
+    (fixture / new_machine).parent.mkdir(parents=True, exist_ok=True)
+    (fixture / old_machine).rename(fixture / new_machine)
+    commit(fixture, "rename server extension")
+    stage_renamed = generate_stage(generate, fixture, "HEAD", root / "stage-renamed")
+    old_machine_out = Path("Sources/OpenCodeCore/Server/MachinePath.swift")
+    renamed_out = Path("Sources/OpenCodeCore/Server/Deep/RenamedMachinePath.swift")
+    if (stage_renamed / old_machine_out).exists():
+        raise AssertionError("renamed extension left old output")
+    if not (stage_renamed / renamed_out).is_file() or (stage_renamed / renamed_out).read_bytes() != old_bytes:
+        raise AssertionError("renamed extension missing or changed")
+    print("ok renamed server extension", flush=True)
+
+    (fixture / "ios/OpenCode/Server/ServerPath.swift").unlink()
+    commit(fixture, "delete server extension")
+    stage_deleted = generate_stage(generate, fixture, "HEAD", root / "stage-deleted")
+    deleted_out = Path("Sources/OpenCodeCore/Server/ServerPath.swift")
+    if (stage_deleted / deleted_out).exists():
+        raise AssertionError("deleted extension left stale output")
+    for required in (added_out, renamed_out):
+        if not (stage_deleted / required).is_file():
+            raise AssertionError(f"remaining extension disappeared: {required}")
+    print("ok deleted server extension without stale output", flush=True)
+
+    clean_snapshot = snapshot(stage_deleted)
+    stage_repeat = generate_stage(generate, fixture, "HEAD", root / "stage-repeat")
+    if snapshot(stage_repeat) != clean_snapshot:
+        raise AssertionError("unchanged rerun was not deterministic")
+    print("ok deterministic unchanged rerun", flush=True)
+
+    dirty = fixture / "ios/OpenCode/Server/OpenCodePairingLink.swift"
+    dirty.write_bytes(dirty.read_bytes() + b"\n// dirty working tree edit\n")
+    (fixture / "ios/OpenCode/Server/DirtyUntracked.swift").write_text(
+        "nonisolated enum DirtyUntracked {}\n"
+    )
+    stage_dirty = generate_stage(generate, fixture, "HEAD", root / "stage-dirty")
+    if snapshot(stage_dirty) != clean_snapshot:
+        raise AssertionError("dirty working tree changed generated output")
+    print("ok dirty working tree ignored", flush=True)
+
+    stale = clone(root, base, "stale")
+    missing_support = "ios/OpenCode/Core/ServerIDClient.swift"
+    (stale / missing_support).unlink()
+    commit(stale, "remove required support entry")
+    expect_value_error(
+        "stale required entry",
+        lambda: generate_stage(generate, stale, "HEAD", root / "stage-stale"),
+        "missing or non-regular input", missing_support,
+    )
+    print("ok stale required entry rejected", flush=True)
+
+    drifted = clone(root, base, "adapter-drift")
+    cache = drifted / "ios/OpenCode/Core/DecodedImageCache.swift"
+    cache_text = cache.read_text()
+    boundary = "nonisolated struct RecencyMap"
+    if cache_text.count(boundary) != 1:
+        raise AssertionError("fixture is missing the expected adapter boundary")
+    cache.write_text(cache_text.replace(boundary, "nonisolated struct RenamedRecencyMap", 1))
+    commit(drifted, "drift adapter boundary")
+    expect_value_error(
+        "stale adapter boundary",
+        lambda: generate_stage(generate, drifted, "HEAD", root / "stage-adapter-drift"),
+        "expected unique boundaries",
+    )
+    print("ok stale adapter boundary rejected", flush=True)
+
+    symlink = clone(root, base, "symlink")
+    link_rel = "ios/OpenCode/Server/ShadowSymlinkExtension.swift"
+    blob = git(symlink, "hash-object", "-w", "--stdin",
+               input_data=b"OpenCodeClient.swift").stdout.decode().strip()
+    git(symlink, "update-index", "--add", "--cacheinfo", f"120000,{blob},{link_rel}")
+    commit(symlink, "add symlink server extension", stage_all=False)
+    expect_value_error(
+        "symlink server input",
+        lambda: generate_stage(generate, symlink, "HEAD", root / "stage-symlink"),
+        "non-regular server input", link_rel,
+    )
+    print("ok symlink input rejected", flush=True)
+
+    collision = clone(root, base, "collision")
+    for side in ("A", "B"):
+        duplicate = collision / f"ios/OpenCode/Server/ShadowCollision{side}/Duplicate.swift"
+        duplicate.parent.mkdir(parents=True)
+        duplicate.write_text(f"nonisolated enum Duplicate{side} {{}}\n")
+    commit(collision, "add duplicate basenames")
+    expect_value_error(
+        "output collision",
+        lambda: generate_stage(generate, collision, "HEAD", root / "stage-collision"),
+        "output collision", "Duplicate.swift",
+    )
+    print("ok output collision rejected", flush=True)
+
+    ownership_fixture = clone(root, base, "ownership")
+    stages = root / "ownership-stages"
+    good = generate_stage(generate, ownership_fixture, "HEAD", stages / "good")
+    marker = (good / marker_name).read_bytes()
+    if owned(good) != marker:
+        raise AssertionError("ownership: generated package was not accepted")
+    if owned(stages / "missing") is not None:
+        raise AssertionError("ownership: missing path was not None")
+    unowned = stages / "unowned"
+    unowned.mkdir(parents=True)
+    expect_value_error("unowned destination", lambda: owned(unowned), "refusing unowned output")
+    modified = stages / "modified"
+    shutil.copytree(good, modified)
+    with (modified / "Package.swift").open("ab") as stream:
+        stream.write(b"\n// modified\n")
+    expect_value_error("modified destination", lambda: owned(modified), "refusing modified output")
+    extra = stages / "extra"
+    shutil.copytree(good, extra)
+    (extra / "extra.txt").write_text("extra\n")
+    expect_value_error("extra output", lambda: owned(extra), "refusing modified output")
+    linked = stages / "linked"
+    linked.symlink_to(good, target_is_directory=True)
+    expect_value_error("symlink destination", lambda: owned(linked), "symlink destination")
+    inner = stages / "inner-link"
+    shutil.copytree(good, inner)
+    (inner / "Package.swift").unlink()
+    (inner / "Package.swift").symlink_to(good / "Package.swift")
+    expect_value_error("symlink output file", lambda: owned(inner), "not a regular file or directory")
+    print("ok ownership protection", flush=True)
+
+    core = init_repo(root / "core-install")
+    install_checks(root, core, baseline, stage_deleted, marker_name)
+
+
+def slow_check(root, base, sync, verified, local_simulator):
+    owned = sync["owned"]
+    if not verified.exists() or not verified.is_dir():
+        raise ValueError(f"--verified package not found: {verified}")
+    marker = owned(verified)
+
+    fixture = clone(root, base, "unresolved")
+    unresolved = fixture / "ios/OpenCode/Server/ShadowUnresolvedDependency.swift"
+    unresolved.write_text(
+        "import Foundation\n\n"
+        "nonisolated enum ShadowUnresolvedDependency {\n"
+        "  static func probe() {\n"
+        f"    _ = {MISSING_SYMBOL}()\n"
+        "  }\n"
+        "}\n"
+    )
+    commit(fixture, "add unresolved Swift dependency")
+
+    output_parent = root / "slow-output"
+    output_parent.mkdir()
+    dest = output_parent / "OpenCodeCore"
+    shutil.copytree(verified, dest)
+    before = snapshot(dest)
+    if snapshot(verified) != before:
+        raise AssertionError("slow: copied package differs from --verified")
+    if owned(dest) != marker:
+        raise AssertionError("slow: copied destination is not owned")
+
+    print("slow: running real sync on unresolved Swift dependency fixture", flush=True)
+    command = [
+        sys.executable, str(SYNC),
+        "--source", str(fixture.resolve()), "--ref", "HEAD", "--output", str(dest),
+    ]
+    if local_simulator:
+        command += ["--local-simulator", local_simulator]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    output = result.stdout or ""
+    if result.returncode == 0:
+        raise AssertionError("slow: unresolved dependency fixture unexpectedly verified:\n" + output[-4000:])
+    output_lower = output.lower()
+    if MISSING_SYMBOL not in output or "cannot find" not in output_lower:
+        raise AssertionError(
+            f"slow: failure did not report missing symbol {MISSING_SYMBOL}:\n" + output[-4000:]
+        )
+    if snapshot(dest) != before:
+        raise AssertionError("slow: previous package changed after failed sync")
+    if owned(dest) != marker:
+        raise AssertionError("slow: previous package ownership changed after failed sync")
+    leftovers = list(output_parent.glob(".shadow-*"))
+    if leftovers:
+        raise AssertionError(f"slow: stale staging left behind: {leftovers}")
+    print("ok slow unresolved dependency failed; previous package preserved", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Run disposable Git fixture checks for OpenCodeCore.")
+    parser.add_argument("--source", type=Path, required=True, help="upstream mobile checkout outside OpenCodeCore")
+    parser.add_argument("--ref", required=True, help="upstream tag or revision to archive for fixtures")
+    parser.add_argument(
+        "--verified", type=Path,
+        help="already verified package to copy; enables slow unresolved-dependency check",
+    )
+    parser.add_argument(
+        "--local-simulator", metavar="UUID",
+        help="simulator UUID passed to real sync; enables slow check (verified defaults to Tools/sync/OpenCodeCore/)",
+    )
+    args = parser.parse_args()
+    source = args.source.resolve()
+    if not source.is_dir():
+        parser.error(f"source is not a directory: {source}")
+    sync = load_sync()
+
+    with tempfile.TemporaryDirectory(prefix="shadow-fixtures-") as temp:
+        root = Path(temp).resolve()
+        base, tag = build_base(root, source, args.ref)
+        fast_checks(root, base, sync, tag)
+        if args.verified is not None or args.local_simulator is not None:
+            verified = (args.verified or (HERE / "OpenCodeCore")).absolute()
+            slow_check(root, base, sync, verified, args.local_simulator)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (AssertionError, OSError, RuntimeError, ValueError,
+            subprocess.CalledProcessError) as error:
+        sys.exit(f"check-fixtures: {error}")

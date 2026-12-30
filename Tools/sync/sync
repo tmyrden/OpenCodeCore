@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import unicodedata
+
+sys.dont_write_bytecode = True
+from adapt import adapt
+
+HERE = Path(__file__).resolve().parent
+APP = "ios/OpenCode/"
+SERVER = APP + "Server/"
+MARK = ".shadow-client.json"
+GENERATOR = "opencode-core/1"
+REPOSITORY = "https://github.com/anomalyco/opencode-mobile.git"
+MODULE = "OpenCodeCore"
+TESTS = "OpenCodeCoreTests"
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def safe(name):
+    path = Path(name)
+    if path.is_absolute() or ".." in path.parts or not path.parts or str(path) != name or "\\" in name:
+        raise ValueError(f"unsafe path: {name!r}")
+    return name
+
+
+def files(root):
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"expected regular directory: {root}")
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError(f"not a regular file or directory: {path}")
+        if path.is_file():
+            yield path.relative_to(root).as_posix(), path.read_bytes()
+
+
+def inventory(root):
+    return {name: digest(data) for name, data in files(root) if name != MARK}
+
+
+def overlaps(left, right):
+    return left == right or left in right.parents or right in left.parents
+
+
+def enclosing_checkout():
+    for parent in (HERE, *HERE.parents):
+        if (parent / ".git").exists():
+            return parent
+    return None
+
+
+def canonical_tag(source, ref, sha):
+    if ref.startswith("refs/tags/"):
+        return ref[len("refs/tags/"):]
+    tags = subprocess.check_output(
+        ["git", "--no-replace-objects", "-C", str(source), "tag", "--list", "--points-at", sha]
+    ).decode().splitlines()
+    if ref in tags:
+        return ref
+    if len(tags) == 1:
+        return tags[0]
+    if tags:
+        stable = [tag for tag in tags if tag.startswith("ios/v")]
+        return sorted(stable or tags)[0]
+    return ref
+
+
+def generate(source, ref, stage):
+    source = source.resolve()
+
+    def git(*args):
+        return subprocess.check_output(["git", "--no-replace-objects", "-C", str(source), *args])
+
+    if Path(git("rev-parse", "--show-toplevel").decode().strip()).resolve() != source:
+        raise ValueError("--source must be the root of the mobile checkout")
+    sha = git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    tag = canonical_tag(source, ref, sha)
+    print("Source", sha, flush=True)
+    manifest = (HERE / "manifest.json").read_bytes()
+    config = json.loads(manifest)
+    tree = {}
+    for entry in git("ls-tree", "-rz", sha, "--", "LICENSE", "ios/OpenCode", "ios/OpenCodeTests").split(b"\0"):
+        if entry:
+            info, name = entry.split(b"\t", 1)
+            mode, kind, oid = info.decode().split()
+            tree[name.decode()] = (mode, oid)
+
+    inputs = {"manifest.json": digest(manifest), "adapt.py": digest((HERE / "adapt.py").read_bytes()),
+              "sync": digest((HERE / "sync").read_bytes())}
+    names = set()
+    swift = set()
+
+    def write(name, data):
+        path = stage / safe(name)
+        key = unicodedata.normalize("NFD", name).casefold()
+        module = tuple(path.relative_to(stage).parts[:2])
+        unit = (module, key.split("/")[-1])
+        if key in names or (name.endswith(".swift") and unit in swift):
+            raise ValueError(f"output collision: {name}")
+        names.add(key)
+        swift.add(unit)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as out:
+            out.write(data)
+
+    def mirror(name, target, relative=None):
+        if name not in tree or tree[name][0] not in ("100644", "100755"):
+            raise ValueError(f"missing or non-regular input at {sha}: {name}")
+        data = git("cat-file", "blob", tree[name][1])
+        inputs[name] = digest(data)
+        write(target, adapt(relative, data) if relative else data)
+
+    mirror("LICENSE", "LICENSE")
+    server = []
+    for name, (mode, _) in tree.items():
+        if name.startswith(SERVER):
+            if mode not in ("100644", "100755"):
+                raise ValueError(f"non-regular server input: {name}")
+            if name.endswith(".swift"):
+                server.append(name[len(APP):])
+    if not server:
+        raise ValueError(f"missing {SERVER} at {sha}; use sync --source /path/to/opencode-mobile")
+    for required in ("Server/OpenCodeClient.swift", "Server/OpenCodeClient+Events.swift",
+                     "Server/OpenCodeClient+Files.swift"):
+        if required not in server:
+            raise ValueError(f"missing adapter input: {required}")
+    for path, reason in config["exclude"].items():
+        if not reason or path not in server:
+            raise ValueError(f"stale or unjustified exclusion: {path}")
+        server.remove(path)
+    for path in server + config["support"]:
+        mirror(APP + safe(path), f"Sources/{MODULE}/" + path, path)
+    for path in config["tests"]:
+        mirror("ios/OpenCodeTests/" + safe(path), f"Tests/{TESTS}/" + path, "Tests/" + path)
+    for name, data in files(HERE / "template"):
+        inputs["template/" + name] = digest(data)
+        write(name, data)
+    record = {
+        "generator": GENERATOR,
+        "repository": REPOSITORY,
+        "tag": tag,
+        "commit": sha,
+        "inputs": inputs,
+        "outputs": inventory(stage),
+    }
+    write(MARK, (json.dumps(record, indent=2, sort_keys=True) + "\n").encode())
+
+
+def owned(path):
+    if path.is_symlink():
+        raise ValueError(f"symlink destination: {path}")
+    if not path.exists():
+        return None
+    marker = path / MARK
+    if not marker.is_file() or marker.is_symlink():
+        raise ValueError(f"refusing unowned output: {path}")
+    data = marker.read_bytes()
+    record = json.loads(data)
+    if not isinstance(record, dict) or record.get("generator") != GENERATOR or inventory(path) != record.get("outputs"):
+        raise ValueError(f"refusing modified output: {path}")
+    return data
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--source", type=Path, required=True)
+    parser.add_argument("--ref", default="HEAD")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--generate-only", action="store_true")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--runner", help="lease command prefix including --")
+    group.add_argument("--local-simulator", help="exclusively lock an idle simulator by UUID")
+    args = parser.parse_args()
+    if args.generate_only and (args.runner or args.local_simulator):
+        parser.error("--generate-only cannot be combined with verification options")
+    source = args.source.resolve()
+    if not source.is_dir():
+        parser.error(f"source is not a directory: {source}")
+    checkout = enclosing_checkout()
+    if checkout is not None and overlaps(source, checkout):
+        parser.error(f"--source must be outside this checkout: {source}")
+    out = args.output.absolute()
+    if out.is_symlink():
+        parser.error(f"unsafe destination: {out}")
+    out = out.resolve()
+    if checkout is not None and overlaps(out, checkout):
+        parser.error(f"destination overlaps this checkout: {out}")
+    if any((p / MARK).exists() for p in out.parents):
+        parser.error("cannot nest output inside another generated package")
+    for protected in [source / "ios", source / ".git", source / "LICENSE",
+                      HERE / "template", HERE / "consumer", HERE]:
+        if out == protected or out in protected.parents or protected in out.parents:
+            parser.error(f"destination overlaps inputs: {out}")
+    if args.generate_only:
+        if out.exists() or out.is_symlink():
+            parser.error(f"output already exists: {out}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=out.parent, prefix=".shadow-") as temp:
+            stage = Path(temp) / MODULE
+            generate(source, args.ref, stage)
+            if out.exists() or out.is_symlink():
+                raise ValueError(f"output appeared during generation: {out}")
+            os.rename(stage, out)
+        print("Generated", out)
+        return
+    previous = owned(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".shadow-") as temp:
+        stage = Path(temp) / MODULE
+        generate(source, args.ref, stage)
+        runner = [] if args.local_simulator else shlex.split(args.runner or "~/bin/mac-sim-lease --")
+        if runner:
+            runner[0] = os.path.expanduser(runner[0])
+        command = runner + [sys.executable, HERE / "verify.py", stage]
+        if args.local_simulator:
+            command.append(args.local_simulator)
+        subprocess.run(command, check=True)
+        if not (stage.parent / "verified").is_file():
+            raise ValueError("runner did not complete verification")
+        if owned(out) != previous or not owned(stage):
+            raise ValueError("destination changed during verification")
+        import ctypes
+        # macOS renamex_np: exclusive creation or atomic swap with the verified old tree.
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renamex_np(os.fsencode(stage), os.fsencode(out), 2 if previous else 4):
+            raise OSError(ctypes.get_errno(), "could not promote package")
+        print("Verified", out)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"sync: {error}")

@@ -1,0 +1,29 @@
+{
+  "support": [
+    "Core/ServerID.swift",
+    "Core/MemoryWarningObserver.swift",
+    "Core/DecodedImageCache.swift",
+    "Composer/FormModels.swift",
+    "Composer/AttachmentFileType.swift",
+    "Composer/PastedText.swift",
+    "Composer/AgentPicker.swift",
+    "Media/AgentFiles/AgentFileLoader.swift",
+    "Transcript/TranscriptNoticeKind.swift",
+    "Transcript/RunError.swift",
+    "Transcript/TranscriptTimeStamps.swift",
+    "Transcript/SessionLinks.swift",
+    "Session/SessionView+Chrome.swift",
+    "Drawer/ProjectIcon.swift",
+    "Voice/VoiceTranscript.swift",
+    "Diagnostics/Diagnostics.swift",
+    "Diagnostics/DiagnosticsNetwork.swift",
+    "Core/ServerIDClient.swift",
+    "Core/AppLog.swift",
+    "Composer/AutocompleteModels.swift",
+    "Composer/ComposerFileAttachment.swift",
+    "Media/AgentFiles/AgentFileReference.swift",
+    "Browser/BrowserPageContext.swift"
+  ],
+  "exclude": {},
+  "tests": ["WireFixture.swift", "WireRequestTests.swift", "OpenCodeEventDecodingTests.swift"]
+}
