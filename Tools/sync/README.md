@@ -16,7 +16,7 @@ Pass an explicit upstream mobile checkout path outside this repository and a
 tag; only committed inputs are read:
 
 ```sh
-Tools/sync/sync --source /path/to/opencode-mobile --ref ios/v0.587.1 \
+Tools/sync/sync --source /path/to/opencode-mobile --ref ios/v0.590.1 \
   --output /path/to/OpenCodeCore-candidate --generate-only
 ```
 
@@ -57,7 +57,7 @@ failed check leaves the repository unchanged.
 Run a full sync without `--generate-only` to verify a disposable output tree:
 
 ```sh
-Tools/sync/sync --source /path/to/opencode-mobile --ref ios/v0.587.1 \
+Tools/sync/sync --source /path/to/opencode-mobile --ref ios/v0.590.1 \
   --output "$PWD/OpenCodeCore-package" --local-simulator "$SIM_UDID"
 ```
 
@@ -72,7 +72,7 @@ in an isolated standalone consumer with fresh DerivedData.
 ## Fixture checks
 
 ```sh
-Tools/sync/check-fixtures --source /path/to/opencode-mobile --ref ios/v0.587.1
+Tools/sync/check-fixtures --source /path/to/opencode-mobile --ref ios/v0.590.1
 ```
 
 Fixture checks build disposable Git repositories from the supplied source path

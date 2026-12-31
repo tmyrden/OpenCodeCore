@@ -111,7 +111,7 @@ public nonisolated struct Client: Sendable {
 
     init(_ item: OpenCodeTranscriptItem) {
       switch item {
-      case let .userText(id, text, _):
+      case let .userText(id, text, _, _):
         self.init(id: id, kind: .user, text: text)
       case let .userImages(id, _):
         self.init(id: id, kind: .user, text: "")

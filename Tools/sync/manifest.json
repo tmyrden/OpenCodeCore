@@ -4,6 +4,7 @@
     "Core/MemoryWarningObserver.swift",
     "Core/DecodedImageCache.swift",
     "Composer/FormModels.swift",
+    "Composer/ComposerQuote.swift",
     "Composer/AttachmentFileType.swift",
     "Composer/PastedText.swift",
     "Composer/AgentPicker.swift",
