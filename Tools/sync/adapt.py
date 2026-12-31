@@ -33,6 +33,10 @@ def adapt(path, data):
         omit("nonisolated struct DiagnosticsEvent:")
     elif path == "Session/SessionView+Chrome.swift":
         text = 'import Foundation\n' + section("nonisolated enum ModelProviderGroup {", "/// A provider's logo")
+    elif path == "Drawer/ServerFlow.swift":
+        # RunError uses the detail filter, not the drawer's connection state or actions.
+        text = ("import Foundation\nnonisolated enum ServerConnectionNotice {\n" +
+                section("  static func sanitizedDetail(", "\n  var title: String {\n    switch kind {") + "}\n")
     elif path == "Drawer/ProjectIcon.swift":
         text = ("import Foundation\n" + section("nonisolated struct OpenCodeProjectIcon:", "  /// Project IDs for") +
                 section("  static func repositorySlug(", "  /// Derives the single-letter") + "}\n")

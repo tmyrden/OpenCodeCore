@@ -15,6 +15,7 @@
     "Transcript/SessionLinks.swift",
     "Session/SessionView+Chrome.swift",
     "Drawer/ProjectIcon.swift",
+    "Drawer/ServerFlow.swift",
     "Voice/VoiceTranscript.swift",
     "Diagnostics/Diagnostics.swift",
     "Diagnostics/DiagnosticsNetwork.swift",

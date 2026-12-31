@@ -3,6 +3,11 @@ import Testing
 @testable import OpenCodeCore
 
 struct ClientTests {
+  @Test func connectionDetailFiltersSystemErrorsButKeepsServerMessages() {
+    #expect(ServerConnectionNotice.sanitizedDetail("NSURLErrorDomain Error -1009") == nil)
+    #expect(ServerConnectionNotice.sanitizedDetail("  Model unavailable\n") == "Model unavailable")
+  }
+
   @Test func healthSendsBasicAuthAndCustomHeaders() async throws {
     let fixture = WireFixture { request in
       request.route == "GET /api/info"
